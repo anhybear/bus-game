@@ -1,0 +1,1356 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <title>Bus Stop Match</title>
+  <style>
+    html, body { margin:0; padding:0; height:100%; background:#0b1220; overflow:hidden; }
+    canvas { display:block; width:100vw; height:100vh; touch-action: manipulation; }
+    /* prevent iOS text selection magnifier weirdness */
+    * { -webkit-tap-highlight-color: transparent; -webkit-user-select:none; user-select:none; }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  // -----------------------------
+  // Responsive canvas + virtual resolution
+  // -----------------------------
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+
+  const VW = 1024;   // virtual width
+  const VH = 768;    // virtual height
+
+  let dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+  let scale = 1;
+  let offsetX = 0, offsetY = 0;
+
+  function resize() {
+    dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+
+    const s = Math.min(w / VW, h / VH);
+    scale = s;
+    offsetX = (w - VW * s) / 2;
+    offsetY = (h - VH * s) / 2;
+
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener("resize", resize, { passive:true });
+  resize();
+
+  function toVirtual(clientX, clientY) {
+    const x = (clientX - offsetX) / scale;
+    const y = (clientY - offsetY) / scale;
+    return { x, y };
+  }
+
+  // -----------------------------
+  // Tiny audio (iOS-safe after first tap)
+  // -----------------------------
+  let audioCtx = null;
+  function ensureAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      audioCtx = AC ? new AC() : null;
+    }
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(()=>{});
+  }
+
+  function beep(type="good") {
+    if (!audioCtx) return;
+    const now = audioCtx.currentTime;
+
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    const f = type === "good" ? 740 : (type === "bus" ? 180 : 220);
+
+    o.type = type === "good" ? "triangle" : "sine";
+    o.frequency.setValueAtTime(f, now);
+
+    const a0 = type === "good" ? 0.06 : 0.05;
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.exponentialRampToValueAtTime(a0, now + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + (type === "bus" ? 0.25 : 0.18));
+
+    o.connect(g);
+    g.connect(audioCtx.destination);
+    o.start(now);
+    o.stop(now + (type === "bus" ? 0.26 : 0.2));
+  }
+
+  // -----------------------------
+  // Helpers: drawing primitives
+  // -----------------------------
+  function rr(ctx, x, y, w, h, r) {
+    r = Math.min(r, w/2, h/2);
+    ctx.beginPath();
+    ctx.moveTo(x+r, y);
+    ctx.arcTo(x+w, y, x+w, y+h, r);
+    ctx.arcTo(x+w, y+h, x, y+h, r);
+    ctx.arcTo(x, y+h, x, y, r);
+    ctx.arcTo(x, y, x+w, y, r);
+    ctx.closePath();
+  }
+
+  function shadow(fn, blur, ox=0, oy=6, color="rgba(0,0,0,0.25)") {
+    ctx.save();
+    ctx.shadowBlur = blur;
+    ctx.shadowOffsetX = ox;
+    ctx.shadowOffsetY = oy;
+    ctx.shadowColor = color;
+    fn();
+    ctx.restore();
+  }
+
+  function lerp(a,b,t){ return a+(b-a)*t; }
+  function clamp(v, a, b){ return Math.max(a, Math.min(b, v)); }
+
+  // -----------------------------
+  // Game parameters / progression
+  // -----------------------------
+  const COLORS = [
+    { key:"red",   base:"#ff4b5c", deep:"#c92a3a", accent:"#ffd3d7", pattern:"stripes" },
+    { key:"blue",  base:"#3aa0ff", deep:"#1e5fa8", accent:"#d6ecff", pattern:"dots" },
+    { key:"green", base:"#45d07a", deep:"#1f7a42", accent:"#d8ffe6", pattern:"chevron" },
+    // Optional later:
+    { key:"yellow",base:"#ffd34d", deep:"#b88912", accent:"#fff0c2", pattern:"grid" },
+  ];
+
+  const LEVELS = [
+    { colors:3, busesToSend:6, spawnEvery:2.2, busWait:14, capacity:4 },
+    { colors:3, busesToSend:6, spawnEvery:2.0, busWait:13, capacity:4 },
+    { colors:3, busesToSend:7, spawnEvery:1.9, busWait:12.5, capacity:4 },
+    { colors:3, busesToSend:7, spawnEvery:1.8, busWait:12.0, capacity:4 },
+    { colors:3, busesToSend:8, spawnEvery:1.7, busWait:11.5, capacity:4 },
+    { colors:3, busesToSend:8, spawnEvery:1.6, busWait:11.0, capacity:4 },
+    // if you want: introduce 4th color gently
+    { colors:4, busesToSend:8, spawnEvery:1.7, busWait:12.0, capacity:4 },
+  ];
+
+  // -----------------------------
+  // Game state
+  // -----------------------------
+  let t = 0;
+  let last = performance.now();
+
+  let levelIndex = 0;
+  let level = LEVELS[levelIndex];
+
+  const state = {
+    mode: "intro", // intro | play | win | lose
+    lives: 3,
+    busesSent: 0,
+    bestCombo: 0,
+    combo: 0,
+    spawnTimer: 0,
+    showTutorial: true,
+    tutorialStep: 0, // 0: tap passenger, 1: tap bus
+    tutorialLocked: false,
+    particles: [],
+    popups: [],
+  };
+
+  // Entities
+  const buses = [];
+  const passengers = []; // queue order
+
+  // Selection
+  let selectedBusId = null;
+  let selectedPassengerId = null;
+
+  // -----------------------------
+  // Create initial scene
+  // -----------------------------
+  const LANE_Y = 560;
+  const BUS_W = 280;
+  const BUS_H = 140;
+  const LANE_X = [ 120, 372, 624 ]; // 3 lanes
+  const STOP_X = 170;
+  const STOP_Y = 220;
+
+  function resetLevel() {
+    level = LEVELS[levelIndex] || LEVELS[LEVELS.length - 1];
+
+    state.mode = "play";
+    state.lives = 3;
+    state.busesSent = 0;
+    state.combo = 0;
+    state.bestCombo = 0;
+    state.spawnTimer = 0;
+    state.particles.length = 0;
+    state.popups.length = 0;
+
+    selectedBusId = null;
+    selectedPassengerId = null;
+
+    buses.length = 0;
+    passengers.length = 0;
+
+    const palette = COLORS.slice(0, level.colors);
+    // Create 3 buses on screen. If 4 colors, cycle them.
+    for (let i = 0; i < 3; i++) {
+      const c = palette[i % palette.length];
+      buses.push(makeBus(i, c));
+    }
+
+    // Tutorial only on first level
+    state.showTutorial = (levelIndex === 0);
+    state.tutorialStep = 0;
+    state.tutorialLocked = false;
+
+    // Seed 2 passengers quickly so there’s something to tap
+    spawnPassenger(true);
+    spawnPassenger(true);
+  }
+
+  function makeBus(lane, colorObj) {
+    return {
+      id: "bus_" + lane + "_" + Math.random().toString(16).slice(2),
+      lane,
+      color: colorObj,
+      x: LANE_X[lane],
+      y: LANE_Y,
+      w: BUS_W,
+      h: BUS_H,
+      count: 0,
+      capacity: level.capacity,
+      waitMax: level.busWait,
+      wait: level.busWait,
+      state: "parked", // parked | leaving | arriving
+      vx: 0,
+      wiggle: 0,
+      glow: 0,
+      spawnDelay: 0,
+    };
+  }
+
+  function spawnPassenger(immediate=false) {
+    if (passengers.length >= 6) return;
+    const palette = COLORS.slice(0, level.colors);
+    const colorObj = palette[(Math.random() * palette.length) | 0];
+
+    const p = {
+      id: "p_" + Math.random().toString(16).slice(2),
+      color: colorObj,
+      x: STOP_X - 90 + (Math.random()*20),
+      y: STOP_Y + 140,
+      targetX: STOP_X + 30,
+      targetY: STOP_Y + 70 + passengers.length * 46,
+      w: 56,
+      h: 64,
+      phase: Math.random()*6.28,
+      state: "walking_in", // walking_in | queued | leaving_angry | boarding
+      leaveDir: -1,
+      glow: 0,
+      angry: 0,
+      bob: 0,
+    };
+    passengers.push(p);
+
+    if (immediate) {
+      p.x = p.targetX;
+      p.y = p.targetY;
+      p.state = "queued";
+    }
+  }
+
+  resetLevel();
+
+  // -----------------------------
+  // Particle / popup helpers
+  // -----------------------------
+  function addParticle(x,y, col, n=10) {
+    for (let i=0;i<n;i++){
+      state.particles.push({
+        x, y,
+        vx:(Math.random()*2-1)*160,
+        vy:(Math.random()*2-1)*160 - 60,
+        life: 0.6 + Math.random()*0.4,
+        t:0,
+        r: 3 + Math.random()*4,
+        col
+      });
+    }
+  }
+
+  function popup(text, x, y, col="rgba(255,255,255,0.9)") {
+    state.popups.push({ text, x, y, col, t:0, life:0.9 });
+  }
+
+  // -----------------------------
+  // Matching logic
+  // -----------------------------
+  function getBusAt(x,y) {
+    for (let i=buses.length-1;i>=0;i--){
+      const b = buses[i];
+      // only clickable when parked
+      if (b.state !== "parked") continue;
+      if (x>=b.x && x<=b.x+b.w && y>=b.y && y<=b.y+b.h) return b;
+    }
+    return null;
+  }
+
+  function getPassengerAt(x,y) {
+    // topmost last in list? but queue order matters; click closest
+    let best = null;
+    let bestD = 1e9;
+    for (const p of passengers) {
+      if (p.state === "leaving_angry" || p.state === "boarding") continue;
+      const px = p.x, py = p.y;
+      if (x>=px-10 && x<=px+p.w+10 && y>=py-10 && y<=py+p.h+10) {
+        const cx = px + p.w/2, cy = py + p.h/2;
+        const d = (x-cx)*(x-cx)+(y-cy)*(y-cy);
+        if (d < bestD) { bestD=d; best=p; }
+      }
+    }
+    return best;
+  }
+
+  function clearSelection() {
+    selectedBusId = null;
+    selectedPassengerId = null;
+  }
+
+  function tryResolve() {
+    const b = buses.find(bb => bb.id === selectedBusId);
+    const p = passengers.find(pp => pp.id === selectedPassengerId);
+    if (!b || !p) return;
+
+    const match = b.color.key === p.color.key;
+    if (match) {
+      // Board passenger
+      p.state = "boarding";
+      p.boardT = 0;
+      p.boardFromX = p.x;
+      p.boardFromY = p.y;
+
+      // target into bus door area
+      p.boardToX = b.x + 50 + (b.count%2)*22;
+      p.boardToY = b.y + 62 + ((b.count/2)|0)*16;
+
+      b.count += 1;
+      state.combo += 1;
+      state.bestCombo = Math.max(state.bestCombo, state.combo);
+
+      beep("good");
+      addParticle(p.x + p.w/2, p.y + p.h/2, b.color.accent, 12);
+      popup("Nice!", p.x + 30, p.y - 10, "rgba(255,255,255,0.9)");
+
+      // if full -> depart
+      if (b.count >= b.capacity) {
+        departBus(b, true);
+      }
+
+      // tutorial progression
+      if (state.showTutorial) {
+        state.tutorialStep = 0; // reset to teach again quickly
+        state.showTutorial = false; // only do it once in practice; keep it simple
+      }
+
+      clearSelection();
+      reorderQueueTargets();
+    } else {
+      // Wrong: passenger angry and leaves
+      p.state = "leaving_angry";
+      p.angry = 1;
+      p.leaveDir = (p.x < VW/2) ? -1 : 1;
+      p.vx = p.leaveDir * (180 + Math.random()*60);
+      p.vy = -80 - Math.random()*40;
+
+      state.lives -= 1;
+      state.combo = 0;
+
+      beep("bad");
+      addParticle(p.x + p.w/2, p.y + 10, "rgba(255,90,90,0.8)", 10);
+      popup("Oops!", p.x + 26, p.y - 10, "rgba(255,220,220,0.95)");
+
+      clearSelection();
+      reorderQueueTargets();
+
+      if (state.lives <= 0) {
+        state.mode = "lose";
+      }
+    }
+  }
+
+  function reorderQueueTargets() {
+    // Remove boarding passengers from queue spacing only once they’re gone
+    let idx = 0;
+    for (const p of passengers) {
+      if (p.state === "queued" || p.state === "walking_in") {
+        p.targetX = STOP_X + 30;
+        p.targetY = STOP_Y + 70 + idx * 46;
+        idx++;
+      }
+    }
+  }
+
+  function departBus(b, fromFull=false) {
+    if (b.state !== "parked") return;
+    b.state = "leaving";
+    b.vx = 520;
+    b.departT = 0;
+    b.departReason = fromFull ? "full" : "time";
+    beep("bus");
+  }
+
+  function spawnReplacementBus(b) {
+    const palette = COLORS.slice(0, level.colors);
+    // keep same color for stability (kid-friendly)
+    const c = b.color;
+    const nb = makeBus(b.lane, c);
+    nb.state = "arriving";
+    nb.x = -nb.w - 60;
+    nb.y = b.y;
+    nb.vx = 680;
+    nb.spawnDelay = 0.2;
+    buses[buses.indexOf(b)] = nb;
+  }
+
+  // -----------------------------
+  // Input (pointer)
+  // -----------------------------
+  canvas.addEventListener("pointerdown", (e) => {
+    ensureAudio();
+    const p = toVirtual(e.clientX, e.clientY);
+    // ignore taps outside the virtual play area (letterboxed)
+    if (p.x < 0 || p.x > VW || p.y < 0 || p.y > VH) return;
+
+    if (state.mode === "win" || state.mode === "lose") {
+      // tap on button area
+      const bx = VW/2 - 140, by = VH/2 + 70, bw = 280, bh = 74;
+      if (p.x>=bx && p.x<=bx+bw && p.y>=by && p.y<=by+bh) {
+        if (state.mode === "win") {
+          levelIndex = Math.min(levelIndex + 1, LEVELS.length - 1);
+          resetLevel();
+        } else {
+          resetLevel();
+        }
+      }
+      return;
+    }
+
+    if (state.mode !== "play") return;
+
+    const hitPassenger = getPassengerAt(p.x, p.y);
+    const hitBus = hitPassenger ? null : getBusAt(p.x, p.y);
+
+    if (!hitPassenger && !hitBus) {
+      // tap empty clears selection (helpful for kids)
+      clearSelection();
+      return;
+    }
+
+    if (hitPassenger) {
+      // select passenger
+      if (selectedPassengerId === hitPassenger.id) {
+        // tapping again deselects
+        selectedPassengerId = null;
+      } else {
+        selectedPassengerId = hitPassenger.id;
+      }
+
+      // If bus already selected, resolve
+      if (selectedBusId && selectedPassengerId) tryResolve();
+      return;
+    }
+
+    if (hitBus) {
+      // select bus
+      if (selectedBusId === hitBus.id) {
+        selectedBusId = null;
+      } else {
+        selectedBusId = hitBus.id;
+      }
+
+      if (selectedBusId && selectedPassengerId) tryResolve();
+      return;
+    }
+  }, { passive:true });
+
+  // -----------------------------
+  // Update loop
+  // -----------------------------
+  function update(dt) {
+    t += dt;
+
+    if (state.mode !== "play") {
+      // particles still animate
+      updateParticles(dt);
+      return;
+    }
+
+    // Spawn passengers
+    state.spawnTimer += dt;
+    if (state.spawnTimer >= level.spawnEvery) {
+      state.spawnTimer = 0;
+      spawnPassenger(false);
+    }
+
+    // Update passengers
+    for (const p of passengers) {
+      p.phase += dt * 6;
+      p.bob = Math.sin(p.phase) * 1.6;
+
+      if (p.state === "walking_in") {
+        const sp = 240;
+        const dx = p.targetX - p.x;
+        const dy = p.targetY - p.y;
+        const d = Math.hypot(dx, dy);
+        if (d < 4) {
+          p.state = "queued";
+          p.x = p.targetX;
+          p.y = p.targetY;
+        } else {
+          p.x += (dx / d) * sp * dt;
+          p.y += (dy / d) * sp * dt;
+        }
+      } else if (p.state === "queued") {
+        // gently ease to target to keep spacing
+        p.x = lerp(p.x, p.targetX, 1 - Math.pow(0.001, dt));
+        p.y = lerp(p.y, p.targetY, 1 - Math.pow(0.001, dt));
+      } else if (p.state === "leaving_angry") {
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.vy += 520 * dt;
+        p.angry = Math.max(0, p.angry - dt*1.6);
+      } else if (p.state === "boarding") {
+        p.boardT += dt;
+        const u = clamp(p.boardT / 0.28, 0, 1);
+        // little hop arc
+        const arc = Math.sin(u*Math.PI) * -18;
+        p.x = lerp(p.boardFromX, p.boardToX, u);
+        p.y = lerp(p.boardFromY, p.boardToY, u) + arc;
+        if (u >= 1) {
+          // remove passenger
+          p._remove = true;
+        }
+      }
+    }
+
+    // Remove off-screen / boarded passengers
+    for (let i=passengers.length-1;i>=0;i--) {
+      const p = passengers[i];
+      if (p._remove) passengers.splice(i,1);
+      else if (p.state === "leaving_angry") {
+        if (p.x < -200 || p.x > VW+200 || p.y > VH+200) passengers.splice(i,1);
+      }
+    }
+
+    // Update buses
+    for (const b of buses) {
+      // wait timer
+      if (b.state === "parked") {
+        b.wait -= dt;
+        if (b.wait <= 0) {
+          departBus(b, false);
+        }
+      }
+
+      // selection glow & hint wiggle
+      const sel = (b.id === selectedBusId) ? 1 : 0;
+
+      // Wiggle if passenger of same color selected
+      const sp = passengers.find(pp => pp.id === selectedPassengerId);
+      const hint = (sp && sp.color.key === b.color.key) ? 1 : 0;
+
+      b.glow = lerp(b.glow, Math.max(sel, hint*0.85), 1 - Math.pow(0.0001, dt));
+      b.wiggle = (hint > 0 && b.state === "parked") ? Math.sin(t*10) * 3.8 : 0;
+
+      if (b.state === "leaving") {
+        b.x += b.vx * dt;
+        b.departT += dt;
+        if (b.x > VW + 80) {
+          // bus left -> count it and respawn
+          state.busesSent += 1;
+          state.combo = Math.min(state.combo, 99);
+
+          if (state.busesSent >= level.busesToSend) {
+            state.mode = "win";
+          } else {
+            spawnReplacementBus(b);
+          }
+        }
+      } else if (b.state === "arriving") {
+        if (b.spawnDelay > 0) {
+          b.spawnDelay -= dt;
+        } else {
+          const target = LANE_X[b.lane];
+          b.x += b.vx * dt;
+          if (b.x >= target) {
+            b.x = target;
+            b.state = "parked";
+          }
+        }
+      }
+    }
+
+    // Glow matching passengers if a bus is selected
+    const sb = buses.find(bb => bb.id === selectedBusId);
+    for (const p of passengers) {
+      if (p.state !== "queued" && p.state !== "walking_in") continue;
+      const match = sb && (p.color.key === sb.color.key);
+      const selected = (p.id === selectedPassengerId);
+      const targetGlow = selected ? 1 : (match ? 0.55 : 0);
+      p.glow = lerp(p.glow, targetGlow, 1 - Math.pow(0.0001, dt));
+    }
+
+    updateParticles(dt);
+    updatePopups(dt);
+  }
+
+  function updateParticles(dt) {
+    for (let i=state.particles.length-1;i>=0;i--){
+      const p = state.particles[i];
+      p.t += dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 460 * dt;
+      if (p.t >= p.life) state.particles.splice(i,1);
+    }
+  }
+
+  function updatePopups(dt) {
+    for (let i=state.popups.length-1;i>=0;i--){
+      const p = state.popups[i];
+      p.t += dt;
+      p.y -= 28 * dt;
+      if (p.t >= p.life) state.popups.splice(i,1);
+    }
+  }
+
+  // -----------------------------
+  // Render
+  // -----------------------------
+  function drawBackground() {
+    // sky gradient
+    const g = ctx.createLinearGradient(0, 0, 0, VH);
+    g.addColorStop(0, "#0b3d66");
+    g.addColorStop(0.55, "#0f2a45");
+    g.addColorStop(1, "#0b1220");
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,VW,VH);
+
+    // subtle bokeh lights
+    ctx.globalAlpha = 0.12;
+    for (let i=0;i<18;i++){
+      const x = (i*83 + (t*10)%120) % VW;
+      const y = 80 + (i%6)*40;
+      ctx.beginPath();
+      ctx.fillStyle = "rgba(255,255,255,0.35)";
+      ctx.arc(x,y, 10 + (i%5)*3, 0, Math.PI*2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // street / sidewalk
+    ctx.fillStyle = "#131a2a";
+    ctx.fillRect(0, 420, VW, 348);
+
+    // sidewalk
+    ctx.fillStyle = "#1a2336";
+    ctx.fillRect(0, 190, VW, 250);
+
+    // curb line
+    ctx.fillStyle = "rgba(255,255,255,0.08)";
+    ctx.fillRect(0, 420, VW, 4);
+
+    // lane markings near buses
+    ctx.globalAlpha = 0.14;
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 6;
+    ctx.setLineDash([18, 18]);
+    for (let i=0;i<3;i++){
+      ctx.beginPath();
+      ctx.moveTo(LANE_X[i] + 22, LANE_Y + BUS_H + 44);
+      ctx.lineTo(LANE_X[i] + BUS_W - 22, LANE_Y + BUS_H + 44);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
+
+    // Trees / decor
+    drawTree(880, 190, 1.0);
+    drawTree(940, 230, 0.85);
+
+    drawBench(720, 300);
+    drawBusStopSign(STOP_X, STOP_Y);
+  }
+
+  function drawTree(x,y, s=1) {
+    ctx.save();
+    ctx.translate(x,y);
+    ctx.scale(s,s);
+
+    shadow(() => {
+      ctx.fillStyle = "rgba(0,0,0,0.22)";
+      ctx.beginPath();
+      ctx.ellipse(0, 120, 54, 14, 0, 0, Math.PI*2);
+      ctx.fill();
+    }, 10, 0, 8);
+
+    // trunk
+    ctx.fillStyle = "#6b4c2a";
+    rr(ctx, -12, 54, 24, 78, 10);
+    ctx.fill();
+
+    // foliage
+    const grad = ctx.createRadialGradient(-10, 40, 10, 0, 30, 80);
+    grad.addColorStop(0, "#67e09b");
+    grad.addColorStop(1, "#1c8b4a");
+    ctx.fillStyle = grad;
+
+    ctx.beginPath();
+    ctx.arc(-22, 44, 42, 0, Math.PI*2);
+    ctx.arc(18, 40, 52, 0, Math.PI*2);
+    ctx.arc(0, 12, 58, 0, Math.PI*2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawBench(x,y) {
+    ctx.save();
+    ctx.translate(x,y);
+
+    shadow(() => {
+      ctx.fillStyle = "rgba(0,0,0,0.22)";
+      ctx.beginPath();
+      ctx.ellipse(80, 64, 88, 14, 0, 0, Math.PI*2);
+      ctx.fill();
+    }, 10, 0, 7);
+
+    rr(ctx, 10, 22, 150, 24, 12);
+    ctx.fillStyle = "#2a3550";
+    ctx.fill();
+
+    // slats
+    ctx.globalAlpha = 0.35;
+    ctx.fillStyle = "#ffffff";
+    for (let i=0;i<4;i++){
+      rr(ctx, 20 + i*35, 26, 22, 16, 8);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // legs
+    ctx.fillStyle = "#1c2438";
+    rr(ctx, 26, 40, 18, 34, 8); ctx.fill();
+    rr(ctx, 126, 40, 18, 34, 8); ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawBusStopSign(x,y) {
+    ctx.save();
+    ctx.translate(x,y);
+
+    // post shadow
+    shadow(() => {
+      ctx.fillStyle = "rgba(0,0,0,0.25)";
+      ctx.beginPath();
+      ctx.ellipse(18, 254, 28, 10, 0, 0, Math.PI*2);
+      ctx.fill();
+    }, 12, 0, 10);
+
+    // post
+    const pg = ctx.createLinearGradient(0,0,0,300);
+    pg.addColorStop(0, "#d5e7ff");
+    pg.addColorStop(1, "#6f86ad");
+    ctx.fillStyle = pg;
+    rr(ctx, 6, 40, 24, 220, 12);
+    ctx.fill();
+
+    // sign
+    shadow(() => {
+      rr(ctx, -20, 0, 86, 64, 18);
+      ctx.fillStyle = "#f5fbff";
+      ctx.fill();
+    }, 12, 0, 6);
+
+    rr(ctx, -14, 8, 74, 48, 16);
+    ctx.fillStyle = "#20314d";
+    ctx.fill();
+
+    // bus icon (simple, not emoji)
+    ctx.fillStyle = "#f5fbff";
+    rr(ctx, 2, 20, 42, 24, 8); ctx.fill();
+    ctx.fillStyle = "#20314d";
+    rr(ctx, 8, 24, 18, 10, 5); ctx.fill();
+    rr(ctx, 28, 24, 10, 10, 5); ctx.fill();
+    ctx.fillStyle = "#f5fbff";
+    ctx.beginPath();
+    ctx.arc(14, 46, 6, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath();
+    ctx.arc(36, 46, 6, 0, Math.PI*2); ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawHUD() {
+    // Lives (smileys)
+    for (let i=0;i<3;i++){
+      drawSmiley(40 + i*52, 36, i < state.lives ? 1 : 0.18);
+    }
+
+    // Level + goal
+    const title = `Level ${levelIndex+1}`;
+    const goal = `Buses sent: ${state.busesSent}/${level.busesToSend}`;
+
+    ctx.save();
+    ctx.font = "700 22px system-ui, -apple-system, Segoe UI, Roboto, Arial";
+    ctx.fillStyle = "rgba(255,255,255,0.9)";
+    ctx.fillText(title, 40, 94);
+
+    ctx.font = "600 22px system-ui, -apple-system, Segoe UI, Roboto, Arial";
+    ctx.fillStyle = "rgba(255,255,255,0.88)";
+    ctx.fillText(goal, 780, 46);
+
+    // Combo (small, fun)
+    if (state.combo >= 3) {
+      ctx.fillStyle = "rgba(255,255,255,0.78)";
+      ctx.fillText(`Combo: ${state.combo}`, 780, 78);
+    }
+    ctx.restore();
+  }
+
+  function drawSmiley(x,y, alpha=1) {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    shadow(() => {
+      ctx.fillStyle = "#ffdd6b";
+      ctx.beginPath();
+      ctx.arc(x, y, 18, 0, Math.PI*2);
+      ctx.fill();
+    }, 10, 0, 6, "rgba(0,0,0,0.35)");
+
+    ctx.strokeStyle = "rgba(0,0,0,0.25)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(x, y, 18, 0, Math.PI*2);
+    ctx.stroke();
+
+    // eyes
+    ctx.fillStyle = "rgba(0,0,0,0.35)";
+    ctx.beginPath(); ctx.arc(x-6, y-4, 2.6, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(x+6, y-4, 2.6, 0, Math.PI*2); ctx.fill();
+
+    // smile
+    ctx.strokeStyle = "rgba(0,0,0,0.35)";
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.arc(x, y+2, 8, 0.12*Math.PI, 0.88*Math.PI);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawBus(b) {
+    const x = b.x + b.wiggle;
+    const y = b.y;
+
+    // ground shadow
+    ctx.save();
+    shadow(() => {
+      ctx.fillStyle = "rgba(0,0,0,0.28)";
+      ctx.beginPath();
+      ctx.ellipse(x + b.w/2, y + b.h + 24, b.w*0.42, 20, 0, 0, Math.PI*2);
+      ctx.fill();
+    }, 14, 0, 10);
+    ctx.restore();
+
+    // glow ring when selected/hinted
+    if (b.glow > 0.01) {
+      ctx.save();
+      ctx.globalAlpha = 0.45 * b.glow;
+      ctx.fillStyle = b.color.accent;
+      ctx.beginPath();
+      ctx.ellipse(x + b.w/2, y + b.h + 24, b.w*0.46, 24, 0, 0, Math.PI*2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // bus body
+    const bodyGrad = ctx.createLinearGradient(x, y, x, y+b.h);
+    bodyGrad.addColorStop(0, b.color.base);
+    bodyGrad.addColorStop(1, b.color.deep);
+
+    shadow(() => {
+      rr(ctx, x, y, b.w, b.h, 28);
+      ctx.fillStyle = bodyGrad;
+      ctx.fill();
+    }, 18, 0, 12);
+
+    // highlight strip
+    ctx.save();
+    ctx.globalAlpha = 0.22;
+    const hg = ctx.createLinearGradient(x, y, x+b.w, y);
+    hg.addColorStop(0, "rgba(255,255,255,0)");
+    hg.addColorStop(0.3, "rgba(255,255,255,0.65)");
+    hg.addColorStop(1, "rgba(255,255,255,0)");
+    ctx.fillStyle = hg;
+    rr(ctx, x+14, y+18, b.w-28, 22, 16);
+    ctx.fill();
+    ctx.restore();
+
+    // windows
+    ctx.save();
+    ctx.globalAlpha = 0.92;
+    const wg = ctx.createLinearGradient(x, y, x, y+70);
+    wg.addColorStop(0, "#cfe9ff");
+    wg.addColorStop(1, "#6cb6ff");
+    ctx.fillStyle = wg;
+
+    rr(ctx, x+22, y+34, b.w-92, 46, 18);
+    ctx.fill();
+
+    // window dividers
+    ctx.globalAlpha = 0.35;
+    ctx.fillStyle = "#20314d";
+    for (let i=0;i<4;i++){
+      rr(ctx, x+44 + i*46, y+40, 10, 36, 6);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // door area
+    ctx.save();
+    ctx.globalAlpha = 0.25;
+    ctx.fillStyle = "#091221";
+    rr(ctx, x+b.w-62, y+44, 40, 74, 18);
+    ctx.fill();
+    ctx.restore();
+
+    // pattern panel
+    drawBusPattern(b, x, y);
+
+    // wheels
+    drawWheel(x+62, y+b.h-6);
+    drawWheel(x+b.w-78, y+b.h-6);
+
+    // capacity dots
+    drawCapacity(b, x, y);
+
+    // timer bar (gentle)
+    drawBusTimer(b, x, y);
+  }
+
+  function drawWheel(cx, cy) {
+    shadow(() => {
+      ctx.fillStyle = "#101828";
+      ctx.beginPath(); ctx.arc(cx, cy, 20, 0, Math.PI*2); ctx.fill();
+    }, 10, 0, 6);
+
+    ctx.fillStyle = "#27324a";
+    ctx.beginPath(); ctx.arc(cx, cy, 12, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,0.35)";
+    ctx.beginPath(); ctx.arc(cx-3, cy-3, 3, 0, Math.PI*2); ctx.fill();
+  }
+
+  function drawBusPattern(b, x, y) {
+    const px = x+18, py = y+92, pw = b.w-36, ph = 30;
+    ctx.save();
+    ctx.globalAlpha = 0.28;
+    ctx.fillStyle = b.color.accent;
+    rr(ctx, px, py, pw, ph, 14);
+    ctx.fill();
+
+    ctx.globalAlpha = 0.32;
+    ctx.fillStyle = "rgba(0,0,0,0.25)";
+
+    if (b.color.pattern === "stripes") {
+      for (let i=0;i<9;i++){
+        rr(ctx, px+10+i*28, py+8, 16, ph-16, 8);
+        ctx.fill();
+      }
+    } else if (b.color.pattern === "dots") {
+      for (let r=0;r<2;r++){
+        for (let i=0;i<10;i++){
+          ctx.beginPath();
+          ctx.arc(px+18+i*24, py+10+r*12, 4, 0, Math.PI*2);
+          ctx.fill();
+        }
+      }
+    } else if (b.color.pattern === "chevron") {
+      ctx.lineWidth = 6;
+      ctx.strokeStyle = "rgba(0,0,0,0.25)";
+      for (let i=0;i<7;i++){
+        ctx.beginPath();
+        ctx.moveTo(px+12+i*40, py+8);
+        ctx.lineTo(px+28+i*40, py+ph/2);
+        ctx.lineTo(px+12+i*40, py+ph-8);
+        ctx.stroke();
+      }
+    } else if (b.color.pattern === "grid") {
+      ctx.globalAlpha = 0.22;
+      ctx.strokeStyle = "rgba(0,0,0,0.3)";
+      ctx.lineWidth = 2;
+      for (let i=0;i<7;i++){
+        ctx.beginPath();
+        ctx.moveTo(px+10+i*34, py+6);
+        ctx.lineTo(px+10+i*34, py+ph-6);
+        ctx.stroke();
+      }
+      for (let j=0;j<3;j++){
+        ctx.beginPath();
+        ctx.moveTo(px+10, py+8+j*10);
+        ctx.lineTo(px+pw-10, py+8+j*10);
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  function drawCapacity(b, x, y) {
+    const cx = x + 26;
+    const cy = y + 18;
+    const r = 8;
+
+    for (let i=0;i<b.capacity;i++){
+      ctx.save();
+      ctx.globalAlpha = i < b.count ? 0.9 : 0.22;
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.arc(cx + i*20, cy, r, 0, Math.PI*2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawBusTimer(b, x, y) {
+    if (b.state !== "parked") return;
+    const w = b.w - 40;
+    const h = 10;
+    const px = x + 20;
+    const py = y + b.h - 18;
+
+    ctx.save();
+    ctx.globalAlpha = 0.22;
+    rr(ctx, px, py, w, h, 6);
+    ctx.fillStyle = "#091221";
+    ctx.fill();
+    ctx.restore();
+
+    const frac = clamp(b.wait / b.waitMax, 0, 1);
+    ctx.save();
+    ctx.globalAlpha = 0.6;
+    rr(ctx, px, py, w*frac, h, 6);
+    ctx.fillStyle = "#ffffff";
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawPassenger(p) {
+    const x = p.x;
+    const y = p.y + p.bob;
+
+    // glow
+    if (p.glow > 0.01) {
+      ctx.save();
+      ctx.globalAlpha = 0.35 * p.glow;
+      ctx.fillStyle = p.color.accent;
+      ctx.beginPath();
+      ctx.ellipse(x + p.w/2, y + p.h + 10, 34, 12, 0, 0, Math.PI*2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // shadow
+    shadow(() => {
+      ctx.fillStyle = "rgba(0,0,0,0.22)";
+      ctx.beginPath();
+      ctx.ellipse(x + p.w/2, y + p.h + 10, 22, 8, 0, 0, Math.PI*2);
+      ctx.fill();
+    }, 10, 0, 7);
+
+    // body (hoodie)
+    const bg = ctx.createLinearGradient(x, y, x, y+p.h);
+    bg.addColorStop(0, p.color.base);
+    bg.addColorStop(1, p.color.deep);
+
+    shadow(() => {
+      rr(ctx, x+6, y+18, p.w-12, p.h-18, 18);
+      ctx.fillStyle = bg;
+      ctx.fill();
+    }, 10, 0, 6);
+
+    // head
+    ctx.save();
+    const skin = ctx.createLinearGradient(x, y, x, y+40);
+    skin.addColorStop(0, "#ffe3c6");
+    skin.addColorStop(1, "#f1c39a");
+    ctx.fillStyle = skin;
+    ctx.beginPath();
+    ctx.arc(x + p.w/2, y+18, 16, 0, Math.PI*2);
+    ctx.fill();
+
+    // cap brim (stylized)
+    ctx.globalAlpha = 0.25;
+    ctx.fillStyle = "#091221";
+    rr(ctx, x + p.w/2 - 16, y+4, 32, 12, 8);
+    ctx.fill();
+    ctx.restore();
+
+    // badge circle (color cue)
+    ctx.save();
+    ctx.globalAlpha = 0.92;
+    ctx.fillStyle = "rgba(255,255,255,0.75)";
+    ctx.beginPath();
+    ctx.arc(x+16, y+40, 10, 0, Math.PI*2);
+    ctx.fill();
+
+    ctx.globalAlpha = 0.95;
+    ctx.fillStyle = p.color.base;
+    ctx.beginPath();
+    ctx.arc(x+16, y+40, 6, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+
+    // selection ring
+    if (p.id === selectedPassengerId) {
+      ctx.save();
+      ctx.globalAlpha = 0.9;
+      ctx.strokeStyle = "rgba(255,255,255,0.9)";
+      ctx.lineWidth = 4;
+      rr(ctx, x-6, y-6, p.w+12, p.h+12, 18);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // angry indicator
+    if (p.angry > 0.01) {
+      ctx.save();
+      ctx.globalAlpha = 0.9 * p.angry;
+      ctx.fillStyle = "rgba(255,90,90,0.95)";
+      ctx.beginPath();
+      ctx.moveTo(x+p.w/2, y-18);
+      ctx.lineTo(x+p.w/2-12, y-2);
+      ctx.lineTo(x+p.w/2+12, y-2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawQueueLane() {
+    // queue guide
+    ctx.save();
+    ctx.globalAlpha = 0.12;
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 6;
+    ctx.setLineDash([14, 14]);
+    ctx.beginPath();
+    ctx.moveTo(STOP_X + 54, STOP_Y + 56);
+    ctx.lineTo(STOP_X + 54, STOP_Y + 330);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  function drawParticles() {
+    for (const p of state.particles) {
+      const u = clamp(1 - p.t / p.life, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = u * 0.9;
+      ctx.fillStyle = p.col;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r * u, 0, Math.PI*2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawPopups() {
+    ctx.save();
+    ctx.font = "700 22px system-ui, -apple-system, Segoe UI, Roboto, Arial";
+    for (const p of state.popups) {
+      const u = clamp(1 - p.t / p.life, 0, 1);
+      ctx.globalAlpha = u;
+      ctx.fillStyle = p.col;
+      ctx.fillText(p.text, p.x, p.y);
+    }
+    ctx.restore();
+  }
+
+  function drawSelectionRings() {
+    const b = buses.find(bb => bb.id === selectedBusId);
+    if (!b || b.state !== "parked") return;
+    ctx.save();
+    ctx.globalAlpha = 0.85;
+    ctx.strokeStyle = "rgba(255,255,255,0.9)";
+    ctx.lineWidth = 5;
+    rr(ctx, b.x-8, b.y-8, b.w+16, b.h+16, 30);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawOverlay(type) {
+    ctx.save();
+    ctx.globalAlpha = 0.88;
+    ctx.fillStyle = "rgba(5,10,20,0.85)";
+    ctx.fillRect(0,0,VW,VH);
+    ctx.globalAlpha = 1;
+
+    const panelW = 720, panelH = 320;
+    const px = (VW-panelW)/2, py = (VH-panelH)/2 - 30;
+
+    shadow(() => {
+      rr(ctx, px, py, panelW, panelH, 28);
+      ctx.fillStyle = "#111a2b";
+      ctx.fill();
+    }, 26, 0, 14, "rgba(0,0,0,0.45)");
+
+    ctx.save();
+    ctx.fillStyle = "rgba(255,255,255,0.92)";
+    ctx.font = "800 42px system-ui, -apple-system, Segoe UI, Roboto, Arial";
+    const title = type === "win" ? "Level Complete" : "Try Again";
+    ctx.fillText(title, px + 54, py + 92);
+
+    ctx.font = "600 24px system-ui, -apple-system, Segoe UI, Roboto, Arial";
+    ctx.fillStyle = "rgba(255,255,255,0.8)";
+    const line1 = type === "win"
+      ? `You sent ${state.busesSent} buses.`
+      : `The line got a little chaotic.`;
+    const line2 = type === "win"
+      ? `Best combo: ${state.bestCombo}`
+      : `Best combo: ${state.bestCombo}`;
+    ctx.fillText(line1, px + 54, py + 140);
+    ctx.fillText(line2, px + 54, py + 176);
+
+    // button
+    const bx = VW/2 - 140, by = VH/2 + 70, bw = 280, bh = 74;
+    shadow(() => {
+      rr(ctx, bx, by, bw, bh, 20);
+      ctx.fillStyle = type === "win" ? "#3aa0ff" : "#45d07a";
+      ctx.fill();
+    }, 18, 0, 10, "rgba(0,0,0,0.4)");
+
+    ctx.fillStyle = "rgba(255,255,255,0.95)";
+    ctx.font = "800 26px system-ui, -apple-system, Segoe UI, Roboto, Arial";
+    const bt = type === "win" ? "Next level" : "Restart";
+    const tw = ctx.measureText(bt).width;
+    ctx.fillText(bt, bx + (bw - tw)/2, by + 48);
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  function drawTutorial() {
+    if (!state.showTutorial) return;
+
+    // very light instruction banner + pointing hints
+    ctx.save();
+    ctx.globalAlpha = 0.88;
+    shadow(() => {
+      rr(ctx, 260, 112, 504, 62, 18);
+      ctx.fillStyle = "rgba(15,25,45,0.85)";
+      ctx.fill();
+    }, 18, 0, 10, "rgba(0,0,0,0.35)");
+
+    ctx.fillStyle = "rgba(255,255,255,0.9)";
+    ctx.font = "700 22px system-ui, -apple-system, Segoe UI, Roboto, Arial";
+    ctx.fillText("Tap a person and the matching bus.", 330, 152);
+
+    // Arrow to first queued passenger if exists
+    const qp = passengers.find(p => p.state === "queued" || p.state === "walking_in");
+    if (qp) drawArrow(qp.x + qp.w/2, qp.y - 30, qp.x + qp.w/2, qp.y + 6);
+
+    ctx.restore();
+  }
+
+  function drawArrow(x1,y1,x2,y2) {
+    ctx.save();
+    ctx.globalAlpha = 0.85;
+    ctx.strokeStyle = "rgba(255,255,255,0.9)";
+    ctx.lineWidth = 5;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(x1,y1);
+    ctx.lineTo(x2,y2);
+    ctx.stroke();
+
+    // arrow head
+    const ang = Math.atan2(y2-y1, x2-x1);
+    const ah = 14;
+    ctx.beginPath();
+    ctx.moveTo(x2, y2);
+    ctx.lineTo(x2 - Math.cos(ang - 0.6)*ah, y2 - Math.sin(ang - 0.6)*ah);
+    ctx.lineTo(x2 - Math.cos(ang + 0.6)*ah, y2 - Math.sin(ang + 0.6)*ah);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(255,255,255,0.9)";
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function render() {
+    // letterbox transform
+    ctx.save();
+    ctx.translate(offsetX, offsetY);
+    ctx.scale(scale, scale);
+
+    // background
+    drawBackground();
+
+    // queue guide
+    drawQueueLane();
+
+    // passengers (back to front)
+    for (const p of passengers) drawPassenger(p);
+
+    // buses
+    for (const b of buses) drawBus(b);
+
+    // selection ring on bus (on top)
+    drawSelectionRings();
+
+    // particles and popups
+    drawParticles();
+    drawPopups();
+
+    // HUD
+    drawHUD();
+
+    // tutorial
+    drawTutorial();
+
+    // overlay win/lose
+    if (state.mode === "win") drawOverlay("win");
+    else if (state.mode === "lose") drawOverlay("lose");
+
+    ctx.restore();
+  }
+
+  // -----------------------------
+  // Main loop
+  // -----------------------------
+  function frame(now) {
+    const dt = Math.min(0.033, (now - last) / 1000);
+    last = now;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  // -----------------------------
+  // Small quality-of-life: prevent double-tap zoom on iOS
+  // -----------------------------
+  let lastTap = 0;
+  document.addEventListener("touchend", (e) => {
+    const now = Date.now();
+    if (now - lastTap <= 300) e.preventDefault();
+    lastTap = now;
+  }, { passive:false });
+
+})();
+</script>
+</body>
+</html>
